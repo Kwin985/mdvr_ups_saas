@@ -3,7 +3,7 @@
 //! 每条 TCP 连接对应一个 [`DeviceHandle`]；下行发送统一走 mpsc 队列 + 单写任务，
 //! 天然保证帧的原子性（不会出现两个任务同时写同一个 socket 造成字节交错）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -13,6 +13,23 @@ use tokio::sync::{RwLock, mpsc};
 use uuid::Uuid;
 
 use crate::protocol::{Frame, ParserStats};
+
+/// 设备最新一条状态的内存副本。
+///
+/// 实时面板每 3s 轮询一次 `/devices/{sn}/live`；如果每次都去 DuckDB 对全部分区做
+/// `WHERE sn = ? ORDER BY ts_ms DESC LIMIT 1`，样本上百万行时会把唯一的写线程
+/// 拖住。ingest 收到 `a` 帧时顺手写一份到这里，在线设备的轮询就完全不碰数据库。
+#[derive(Debug, Clone, Default)]
+pub struct LiveStatus {
+    pub ts_ms: i64,
+    pub input_voltage: f64,
+    pub output_voltage: f64,
+    pub temperature: f64,
+    pub battery: i64,
+    pub health: i64,
+    pub load_percent: i64,
+    pub firmware: String,
+}
 
 #[derive(Debug)]
 pub struct DeviceHandle {
@@ -24,6 +41,8 @@ pub struct DeviceHandle {
     pub connected_at_ms: i64,
     pub tx: mpsc::Sender<Vec<u8>>,
     last_seen_ms: AtomicI64,
+    /// 最近一条 `a` 帧的状态（实时面板优先读这里，见 [`LiveStatus`]）
+    latest: std::sync::Mutex<Option<LiveStatus>>,
     /// OTA 期间置位，普通轮询/配置下发被拒绝（升级隔离）
     busy: AtomicBool,
     pub parser_stats: std::sync::Mutex<ParserStats>,
@@ -46,9 +65,20 @@ impl DeviceHandle {
             connected_at_ms,
             tx,
             last_seen_ms: AtomicI64::new(connected_at_ms),
+            latest: std::sync::Mutex::new(None),
             busy: AtomicBool::new(false),
             parser_stats: std::sync::Mutex::new(ParserStats::default()),
         }
+    }
+
+    /// 记录最近一条 `a` 帧的状态（ingest 每帧调用一次）。
+    pub fn set_latest(&self, status: LiveStatus) {
+        *self.latest.lock().unwrap() = Some(status);
+    }
+
+    /// 最近一条状态；刚连上、还没收到 `a` 帧时是 `None`。
+    pub fn latest(&self) -> Option<LiveStatus> {
+        self.latest.lock().unwrap().clone()
     }
 
     pub async fn sn(&self) -> String {
@@ -188,6 +218,23 @@ impl Registry {
 
     pub async fn online_count(&self) -> usize {
         self.devices.read().await.len()
+    }
+
+    /// 设备树只需要「在线 SN」和「OTA 中的 SN」两个集合。
+    ///
+    /// 比 [`Registry::list`] 便宜得多：`list` 要为每台设备克隆 mdvr_id / remote /
+    /// parser_stats 并逐个 `sn().await`，上千台在线时每次建树都是几千次分配。
+    pub async fn online_flags(&self) -> (HashMap<String, bool>, HashSet<String>) {
+        let map = self.devices.read().await;
+        let mut online = HashMap::with_capacity(map.len());
+        let mut busy = HashSet::new();
+        for (sn, h) in map.iter() {
+            online.insert(sn.clone(), true);
+            if h.is_busy() {
+                busy.insert(sn.clone());
+            }
+        }
+        (online, busy)
     }
 
     /// 下行发送。`force` 用于 OTA 自身，可绕过 busy 隔离。

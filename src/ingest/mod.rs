@@ -371,8 +371,22 @@ impl Ingest {
                         *persisted = true;
                         tracing::info!(sn = %sn, mdvr = %mdvr_id, "首次收到合法状态帧，设备入库");
                     }
-                    self.store
-                        .insert_samples(vec![Sample::from_status_a(sn, ts, &st, frame.encode())]);
+                    let sample = Sample::from_status_a(sn, ts, &st, frame.encode());
+                    // 顺手留一份内存副本：实时面板每 3s 轮询一次，优先读这里，
+                    // 不必每次都去 DuckDB 扫全部分区取「最新一行」。
+                    if let Some(h) = self.registry.get(sn).await {
+                        h.set_latest(registry::LiveStatus {
+                            ts_ms: sample.ts_ms,
+                            input_voltage: sample.input_voltage as f64,
+                            output_voltage: sample.output_voltage as f64,
+                            temperature: sample.temperature as f64,
+                            battery: sample.battery as i64,
+                            health: sample.health as i64,
+                            load_percent: sample.load_percent as i64,
+                            firmware: sample.firmware.clone(),
+                        });
+                    }
+                    self.store.insert_samples(vec![sample]);
                 }
                 Err(e) => tracing::warn!(sn = %sn, error = %e, "'a' 状态载荷解析失败"),
             },

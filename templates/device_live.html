@@ -1,6 +1,8 @@
 <div id="liveMetrics"
      hx-get="/devices/{{ sn }}/live"
-     hx-trigger="every 3s"
+     {#- 在线时 3s 跟手；离线设备的数值不会变，15s 一次足够，
+         否则一个没人看的面板也在每 3s 扫一遍历史表。 -#}
+     hx-trigger="every {% if online %}3s{% else %}15s{% endif %}"
      hx-swap="outerHTML">
   <div class="detail-head">
     <div class="detail-badges">

@@ -10,7 +10,7 @@ use chrono::{Local, TimeZone, Utc};
 use serde::Deserialize;
 
 use crate::config::Config;
-use crate::ingest::registry::Registry;
+use crate::ingest::registry::{LiveStatus, Registry};
 use crate::metrics::Metrics;
 use crate::ota::{JobProgress, OtaError, OtaManager};
 use crate::protocol::{Frame, Version, ack, cmd, codec};
@@ -78,9 +78,23 @@ fn display_group(name: &str, t: &Tr) -> String {
     }
 }
 
+/// 离线设备的兜底：把库里最后一条样本转成内存结构，
+/// 让实时面板的渲染路径只处理 `LiveStatus` 一种类型。
+fn live_from_row(s: crate::storage::SampleRow) -> LiveStatus {
+    LiveStatus {
+        ts_ms: s.ts_ms,
+        input_voltage: s.input_voltage,
+        output_voltage: s.output_voltage,
+        temperature: s.temperature,
+        battery: s.battery,
+        health: s.health,
+        load_percent: s.load_percent,
+        firmware: s.firmware,
+    }
+}
+
 /// `OtaError` 的 Display 是中文（服务日志用），不能原样塞进英文界面的 toast。
-fn ota_error_text(t: &Tr, e: &OtaError) -> String {
-    use OtaError::*;
+fn ota_error_text(t: &Tr, e: &OtaError) -> String {    use OtaError::*;
     match e {
         Offline => t.tr("ota.err.offline").into(),
         Busy => t.tr("ota.err.busy").into(),
@@ -380,7 +394,6 @@ struct AnalysisTemplate {
 #[allow(dead_code)]
 struct DevicePanel {
     t: Tr,
-    i18n_js: String,
     sn: String,
     mdvr_id: String,
     owner: String,
@@ -424,7 +437,6 @@ struct DevicePanel {
 #[allow(dead_code)]
 struct HistoryTemplate {
     t: Tr,
-    i18n_js: String,
     sn: String,
     chart: String,
     /// 「设备 X · 当前窗口：近 N 小时」
@@ -1256,7 +1268,11 @@ pub async fn device_panel(
     };
     let t = Tr::from(state.settings.lang()).with_site(state.settings.str("site_title"));
     let live = state.registry.get(&sn).await;
-    let latest = state.store.latest(&sn).await.ok().flatten();
+    // 在线设备优先用内存里的最新状态，离线才回退到库里的最后一条
+    let latest = match live.as_ref().and_then(|l| l.latest()) {
+        Some(s) => Some(s),
+        None => state.store.latest(&sn).await.ok().flatten().map(live_from_row),
+    };
     let now = Utc::now().timestamp_millis();
     let from = now - 24 * 3600 * 1000;
     let buckets = state
@@ -1301,8 +1317,7 @@ pub async fn device_panel(
 
     let all_users = state.store.users().await.unwrap_or_default();
     DevicePanel {
-        t: Tr::from(state.settings.lang()).with_site(state.settings.str("site_title")),
-        i18n_js: i18n::js_dict(&state.settings.lang()),
+        t: t.clone(),
         sn: sn.clone(),
         mdvr_id: row.mdvr_id.clone(),
         owner: row.owner.clone(),
@@ -1549,8 +1564,7 @@ pub async fn history_partial(
     );
 
     HistoryTemplate {
-        t: Tr::from(state.settings.lang()).with_site(state.settings.str("site_title")),
-        i18n_js: i18n::js_dict(&state.settings.lang()),
+        t: t.clone(),
         sn: sn.clone(),
         chart: chart::line_chart(
             &Series {
@@ -2664,25 +2678,19 @@ fn tree_stats(forest: &[UserNode]) -> TreeStats {
 async fn load_forest(state: &AppState, user: &AuthUser) -> Vec<UserNode> {
     let users = state.store.users().await.unwrap_or_default();
     let devices = state.store.devices().await.unwrap_or_default();
-    let latest: HashMap<String, crate::storage::LatestRow> = state
+    // 每台设备最新状态走 20s 缓存，与前端树的轮询周期对齐：
+    // 全表窗口函数不必每个页面每次轮询都跑一遍，多个页面共享同一次查询。
+    // 电量/健康几十秒才变一次，20s 的陈旧度在界面上看不出来。
+    let latest = state
         .store
-        .latest_all()
+        .latest_all_cached(std::time::Duration::from_secs(20))
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|l| (l.sn.clone(), l))
-        .collect();
-    let live = state.registry.list().await;
-    let online: HashMap<String, bool> = live.iter().map(|l| (l.sn.clone(), true)).collect();
-    let busy: HashSet<String> = live
-        .iter()
-        .filter(|l| l.busy)
-        .map(|l| l.sn.clone())
-        .collect();
+        .unwrap_or_default();
+    let (online, busy) = state.registry.online_flags().await;
     let mut forest = tree::build_tree(
         &users,
         &devices,
-        &latest,
+        latest.as_ref(),
         &online,
         &busy,
         &user.username,
@@ -2771,6 +2779,17 @@ pub async fn monitor_page(
     .map_err(|e| AppError(anyhow::anyhow!(e)))
 }
 
+/// `/api/tree` 的响应体。
+///
+/// 刻意不用 `serde_json::json!`：那会先把整棵树（设备上千时是上万个字符串）
+/// 复制成一棵 `Value`，再序列化一遍；derive 之后只序列化一次。
+#[derive(serde::Serialize)]
+struct TreeResponse<'a> {
+    tree: &'a [UserNode],
+    stats: TreeStats,
+    idle_secs: i64,
+}
+
 pub async fn tree_json(State(state): State<AppState>, user: AuthUser) -> Response {
     let forest = load_forest(&state, &user).await;
     let stats = tree_stats(&forest);
@@ -2780,11 +2799,11 @@ pub async fn tree_json(State(state): State<AppState>, user: AuthUser) -> Respons
         .i64("session_idle_min", state.cfg.session_idle_min)
         .clamp(1, 720)
         * 60;
-    axum::Json(serde_json::json!({
-        "tree": forest,
-        "stats": stats,
-        "idle_secs": idle_secs,
-    }))
+    axum::Json(TreeResponse {
+        tree: &forest,
+        stats,
+        idle_secs,
+    })
     .into_response()
 }
 
@@ -2799,11 +2818,15 @@ pub async fn device_live(
         return Ok(Html(format!("<div class='empty-hint'>{}</div>", t.tr("cmd.err_device"))));
     }
     let live = state.registry.get(&sn).await;
-    let latest = state.store.latest(&sn).await.ok().flatten();
+    // 在线设备的最新状态在内存里（ingest 每帧写入），不必查库；只有离线、
+    // 或刚连上还没收到 `a` 帧时才回退到 DuckDB 取最后一条历史样本。
+    let latest = match live.as_ref().and_then(|l| l.latest()) {
+        Some(s) => Some(s),
+        None => state.store.latest(&sn).await.ok().flatten().map(live_from_row),
+    };
     let row = state.store.device(&sn).await.ok().flatten().unwrap_or_default();
     DeviceLive {
-        t: Tr::from(state.settings.lang()).with_site(state.settings.str("site_title")),
-        i18n_js: i18n::js_dict(&state.settings.lang()),
+        t: t.clone(),
         sn,
         online: live.is_some(),
         busy: live.as_ref().map(|l| l.is_busy()).unwrap_or(false),
@@ -2858,7 +2881,6 @@ pub async fn device_live(
 #[allow(dead_code)]
 struct DeviceLive {
     t: Tr,
-    i18n_js: String,
     sn: String,
     online: bool,
     busy: bool,

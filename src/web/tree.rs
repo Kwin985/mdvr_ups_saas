@@ -93,13 +93,13 @@ pub fn subtree_usernames(users: &[UserRow], root: &str) -> HashSet<String> {
 /// 把设备按「归属 → 分组」挂到用户节点上。
 fn attach_devices(
     node: &mut UserNode,
-    devices: &[DeviceRow],
+    devices: &[&DeviceRow],
     latest: &HashMap<String, LatestRow>,
     online: &HashMap<String, bool>,
     busy: &HashSet<String>,
 ) {
     let mut grouped: BTreeMap<&str, Vec<&DeviceRow>> = BTreeMap::new();
-    for d in devices.iter().filter(|d| d.owner == node.name) {
+    for &d in devices {
         grouped.entry(d.group_name.as_str()).or_default().push(d);
     }
     for (group, mut items) in grouped {
@@ -156,6 +156,13 @@ pub fn build_tree(
     is_admin: bool,
 ) -> Vec<UserNode> {
     let known: HashSet<&str> = users.iter().map(|u| u.username.as_str()).collect();
+    // 先按归属分桶：`attach_devices` 每建一个用户节点都要用自己那一桶，
+    // 旧实现是「每个节点都遍历全部设备按 owner 过滤」，用户 50 + 设备 2000
+    // 就是 10 万次比较，且每次 /api/tree 都跑一遍。分桶后总体只剩 O(设备数)。
+    let mut by_owner: HashMap<&str, Vec<&DeviceRow>> = HashMap::new();
+    for d in devices {
+        by_owner.entry(d.owner.as_str()).or_default().push(d);
+    }
     let mut children: HashMap<&str, Vec<&UserRow>> = HashMap::new();
     for u in users {
         // 上级不存在（被删或写错）时按顶级处理，避免整棵子树消失
@@ -174,7 +181,7 @@ pub fn build_tree(
         u: &UserRow,
         depth: usize,
         children: &HashMap<&str, Vec<&UserRow>>,
-        devices: &[DeviceRow],
+        by_owner: &HashMap<&str, Vec<&DeviceRow>>,
         latest: &HashMap<String, LatestRow>,
         online: &HashMap<String, bool>,
         busy: &HashSet<String>,
@@ -188,11 +195,15 @@ pub fn build_tree(
             depth,
             ..Default::default()
         };
-        attach_devices(&mut node, devices, latest, online, busy);
+        let mine = by_owner
+            .get(u.username.as_str())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        attach_devices(&mut node, mine, latest, online, busy);
         if let Some(kids) = children.get(u.username.as_str()) {
             node.children = kids
                 .iter()
-                .map(|k| make(k, depth + 1, children, devices, latest, online, busy))
+                .map(|k| make(k, depth + 1, children, by_owner, latest, online, busy))
                 .collect();
         }
         node.recount();
@@ -210,15 +221,17 @@ pub fn build_tree(
 
     let mut forest: Vec<UserNode> = roots
         .into_iter()
-        .map(|u| make(u, 0, &children, devices, latest, online, busy))
+        .map(|u| make(u, 0, &children, &by_owner, latest, online, busy))
         .collect();
 
     // 未分配设备只对管理员可见，作为管理员节点下的一个子节点，保证计数自洽
     if is_admin {
-        let orphans: Vec<&DeviceRow> = devices
-            .iter()
-            .filter(|d| d.owner.is_empty() || !known.contains(d.owner.as_str()))
-            .collect();
+        let mut orphans: Vec<&DeviceRow> = Vec::new();
+        for (owner, list) in &by_owner {
+            if owner.is_empty() || !known.contains(*owner) {
+                orphans.extend(list.iter().copied());
+            }
+        }
         if !orphans.is_empty() {
             // 统一改写成伪归属，再一次性分组，避免同名分组被拆成多份
             let orphans: Vec<DeviceRow> = orphans
@@ -228,6 +241,7 @@ pub fn build_tree(
                     ..d.clone()
                 })
                 .collect();
+            let orphan_refs: Vec<&DeviceRow> = orphans.iter().collect();
             let mut node = UserNode {
                 key: "u:__unassigned__".into(),
                 name: "__unassigned__".into(),
@@ -238,7 +252,7 @@ pub fn build_tree(
                 depth: 1,
                 ..Default::default()
             };
-            attach_devices(&mut node, &orphans, latest, online, busy);
+            attach_devices(&mut node, &orphan_refs, latest, online, busy);
             node.recount();
             match forest.iter_mut().find(|n| n.name == root) {
                 Some(root_node) => {

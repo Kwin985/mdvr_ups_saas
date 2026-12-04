@@ -11,7 +11,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, get_service, post};
 use axum::{Json, Router};
 use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
@@ -96,13 +96,31 @@ pub fn router(state: AppState) -> Router {
         .route("/ups", get(handlers::ups_showcase))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_json))
-        .nest_service("/static", ServeDir::new(state.cfg.static_dir.clone()))
+        // 静态资源统一带 ?v=N（或内容不变），可以长缓存；没有 Cache-Control 时
+        // 浏览器每次刷新都要发一次条件请求，弱网下白跑一个 RTT。
+        .nest_service(
+            "/static",
+            get_service(ServeDir::new(state.cfg.static_dir.clone()))
+                .layer(middleware::map_response(cache_static_assets)),
+        )
         .merge(protected)
         .layer(TraceLayer::new_for_http())
         // 响应压缩：设备树 JSON / 页面 HTML 压缩率约 15–19 倍。
         // 公网按流量计费的部署（如 GCP e2-micro 每月 1GB 出站）必须开启。
         .layer(CompressionLayer::new())
         .with_state(state)
+}
+
+/// 给 `/static` 下的响应加长缓存头（文件名带 `?v=N`，换版本会换 URL）。
+/// 只对 2xx 加：404 不该被缓存一天，否则路径写错时修好了用户还看不到。
+async fn cache_static_assets(mut resp: Response) -> Response {
+    if resp.status().is_success() {
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("public, max-age=86400"),
+        );
+    }
+    resp
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {

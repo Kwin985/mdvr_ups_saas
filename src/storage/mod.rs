@@ -353,6 +353,9 @@ enum Cmd {
 pub struct Store {
     tx: mpsc::UnboundedSender<Cmd>,
     pub stats: Arc<StoreStats>,
+    /// `latest_all` 的短 TTL 缓存，见 [`Store::latest_all_cached`]。
+    /// `Arc<Mutex<..>>` 让 `Store` 的克隆共享同一份缓存。
+    latest_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, Arc<HashMap<String, LatestRow>>)>>>,
 }
 
 #[derive(Debug, Default)]
@@ -425,7 +428,11 @@ impl Store {
         ready_rx
             .recv()
             .context("DuckDB 初始化无响应")??;
-        Ok(Self { tx, stats })
+        Ok(Self {
+            tx,
+            stats,
+            latest_cache: Arc::new(std::sync::Mutex::new(None)),
+        })
     }
 
     pub fn insert_samples(&self, samples: Vec<Sample>) {
@@ -634,6 +641,36 @@ impl Store {
             StoreResult::LatestAll(v) => Ok(v),
             _ => Err(anyhow!("意外的查询结果")),
         }
+    }
+
+    /// 设备树用的「每台设备最新状态」，带短 TTL 进程内缓存。
+    ///
+    /// `latest_all` 要对**全部月分区**做一次
+    /// `row_number() OVER (PARTITION BY sn ORDER BY ts_ms DESC)`：样本上百万行时
+    /// 是重查询，而设备树本身 20s 才轮询一次、电量/健康变化也慢。5s 缓存把
+    /// 「每个打开页面的每 20s 各查一次」压成「全局每 5s 一次」。
+    pub async fn latest_all_cached(
+        &self,
+        ttl: std::time::Duration,
+    ) -> Result<Arc<HashMap<String, LatestRow>>> {
+        let hit = {
+            let guard = self.latest_cache.lock().unwrap();
+            guard
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < ttl)
+                .map(|(_, map)| map.clone())
+        };
+        if let Some(map) = hit {
+            return Ok(map);
+        }
+        let rows = self.latest_all().await?;
+        let map: Arc<HashMap<String, LatestRow>> = Arc::new(
+            rows.into_iter()
+                .map(|l| (l.sn.clone(), l))
+                .collect::<HashMap<_, _>>(),
+        );
+        *self.latest_cache.lock().unwrap() = Some((std::time::Instant::now(), map.clone()));
+        Ok(map)
     }
 
     pub async fn history(&self, q: HistoryQuery) -> Result<Vec<SampleRow>> {
@@ -1742,59 +1779,92 @@ impl WriterState {
         }
         drop(stmt);
 
-        let mut victims: Vec<(String, u8)> = Vec::new(); // 1=fallback 2=invalid 3=idle
+        // 先按规则筛出「可能是垃圾」的候选，再一次性确认谁有样本。
+        // 旧实现是每个候选各跑一次 `SELECT 1 FROM ups_status WHERE sn = ?`，
+        // 候选上百时等于上百次全表扫，会把唯一的写线程卡住几分钟。
+        let mut candidates: Vec<(String, u8, bool)> = Vec::new(); // (sn, kind, online)
         for (sn, last_seen, online) in all {
             let invalid = !codec::is_valid_identity(&sn);
             let fallback = codec::is_fallback_sn(&sn);
             let stale = idle_days > 0 && last_seen < idle_cutoff;
             if !invalid && !fallback && !stale {
-                continue; // 完全正常的设备，跳过（省掉样本查询）
+                continue;
             }
-            let has_samples = self.has_samples(&sn)?;
-            if invalid {
+            let kind = if invalid {
+                2
+            } else if fallback {
+                1
+            } else {
+                3
+            };
+            candidates.push((sn, kind, online));
+        }
+        if candidates.is_empty() {
+            return Ok(report);
+        }
+
+        let sns: Vec<String> = candidates.iter().map(|(sn, _, _)| sn.clone()).collect();
+        let with_samples = self.sample_sns(&sns)?;
+
+        let mut victims: Vec<(String, u8)> = Vec::new(); // 1=fallback 2=invalid 3=idle
+        for (sn, kind, online) in candidates {
+            if kind == 2 {
+                // 乱码身份一律清掉（连带样本）
                 victims.push((sn, 2));
-            } else if !online && (fallback || stale) && !has_samples {
-                // 在线设备一律不动：SN 未烧写的 UPS 只能靠 `UPS-<IP>` 认人，
-                // 万一样本还没落盘就被清掉，平台上就再也看不到它了。
-                victims.push((sn, if fallback { 1 } else { 3 }));
+                continue;
+            }
+            // 在线设备一律不动：SN 未烧写的 UPS 只能靠 `UPS-<IP>` 认人，
+            // 万一样本还没落盘就被清掉，平台上就再也看不到它了。
+            if !online && !with_samples.contains(&sn) {
+                victims.push((sn, kind));
             }
         }
         if victims.is_empty() {
             return Ok(report);
         }
-
-        let keys: Vec<String> = self.partitions.iter().cloned().collect();
-        self.conn.execute_batch("BEGIN TRANSACTION;")?;
-        let mut applied: Result<()> = Ok(());
-        for (sn, kind) in &victims {
-            for key in &keys {
-                let table = format!("ups_status_{key}");
-                match self.conn.execute(
-                    &format!("DELETE FROM \"{table}\" WHERE sn = ?"),
-                    params![sn.as_str()],
-                ) {
-                    Ok(n) => report.samples += n as u64,
-                    Err(e) => {
-                        applied = Err(e.into());
-                        break;
-                    }
-                }
-            }
-            if applied.is_err() {
-                break;
-            }
-            if let Err(e) = self.conn.execute(
-                "DELETE FROM devices WHERE sn = ?",
-                params![sn.as_str()],
-            ) {
-                applied = Err(e.into());
-                break;
-            }
+        for (_, kind) in &victims {
             match *kind {
                 1 => report.fallback += 1,
                 2 => report.invalid += 1,
                 _ => report.idle += 1,
             }
+        }
+
+        // 删除同样走集合式：受害者灌进临时表，每个分区一条 DELETE，
+        // 而不是「每台设备 × 每个分区」各一条（100 台 × 3 分区 = 300 条语句）。
+        // 临时表在事务外建好，事务里只剩 DELETE，回滚语义更干净。
+        let keys: Vec<String> = self.partitions.iter().cloned().collect();
+        self.conn
+            .execute_batch("CREATE OR REPLACE TEMP TABLE junk_victims (sn VARCHAR);")?;
+        {
+            let mut app = self.conn.appender("junk_victims")?;
+            for (sn, _) in &victims {
+                app.append_row(params![sn.as_str()])?;
+            }
+            app.flush()?;
+        }
+        self.conn.execute_batch("BEGIN TRANSACTION;")?;
+        let mut applied: Result<()> = Ok(());
+        for key in &keys {
+            let table = format!("ups_status_{key}");
+            match self.conn.execute(
+                &format!("DELETE FROM \"{table}\" WHERE sn IN (SELECT sn FROM junk_victims)"),
+                [],
+            ) {
+                Ok(n) => report.samples += n as u64,
+                Err(e) => {
+                    applied = Err(e.into());
+                    break;
+                }
+            }
+        }
+        if applied.is_ok()
+            && let Err(e) = self.conn.execute(
+                "DELETE FROM devices WHERE sn IN (SELECT sn FROM junk_victims)",
+                [],
+            )
+        {
+            applied = Err(e.into());
         }
         match applied {
             Ok(()) => self.conn.execute_batch("COMMIT;")?,
@@ -1815,17 +1885,34 @@ impl WriterState {
         Ok(report)
     }
 
-    /// 该 SN 在历史分区里是否存在样本。分区为空时直接返回 false
-    /// （`ups_status` 视图只在有分区时才存在）。
-    fn has_samples(&self, sn: &str) -> Result<bool> {
-        if self.partitions.is_empty() {
-            return Ok(false);
+    /// 给定一批 SN，返回其中**在历史样本里出现过**的那些。
+    ///
+    /// 用临时表 + 一次 JOIN 代替「每个 SN 各查一次」：候选上百时，
+    /// 旧写法是上百次全表扫，会把唯一的写线程卡住几分钟。
+    fn sample_sns(&mut self, sns: &[String]) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        // 没有任何分区时 `ups_status` 视图不存在（只在有分区时才建），直接当作「无样本」
+        if sns.is_empty() || self.partitions.is_empty() {
+            return Ok(out);
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT 1 FROM ups_status WHERE sn = ? LIMIT 1")?;
-        let mut rows = stmt.query(params![sn])?;
-        Ok(rows.next()?.is_some())
+        self.conn
+            .execute_batch("CREATE OR REPLACE TEMP TABLE junk_candidates (sn VARCHAR);")?;
+        {
+            let mut app = self.conn.appender("junk_candidates")?;
+            for sn in sns {
+                app.append_row(params![sn.as_str()])?;
+            }
+            app.flush()?;
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT c.sn FROM junk_candidates c
+             JOIN ups_status u ON u.sn = c.sn",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            out.insert(r?);
+        }
+        Ok(out)
     }
 
     /// 事务内的实际清理动作。
